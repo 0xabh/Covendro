@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { ApiError } from "../../errors.js";
+import { createNearRpcClient, type NearRpcClient } from "../near-rpc-client.js";
 
 export const nearTransactionHash = z.string().regex(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/);
 const successStatus = z.object({ SuccessValue: z.string() });
@@ -34,30 +35,25 @@ function parseJson(text: string): unknown {
   try { return JSON.parse(text); } catch { return null; }
 }
 
-async function nearRpc(method: string, params: object): Promise<unknown> {
-  const url = process.env.NEAR_TREASURY_RPC_URL;
-  if (!url?.startsWith("https://")) throw new ApiError(503, "NEAR_RPC_UNAVAILABLE", "Configure an HTTPS NEAR mainnet RPC endpoint");
+export async function verifyNearFunding(input: {
+  txHash: string; signerId: string; tokenContract: string; recipient: string; amountAtomic: string; memo: string | null;
+}, rpc: NearRpcClient = createNearRpcClient({ timeoutMs: 10_000, requestId: "covendro-origin-funding" })) {
+  async function evidenceRequest(method: string, params: object) {
+    try {
+      return await rpc.request(method, params);
+    } catch {
+      throw new ApiError(503, "NEAR_FUNDING_EVIDENCE_UNAVAILABLE", "NEAR funding evidence is unavailable; the reservation remains active");
+    }
+  }
+  let mainnet: boolean;
   try {
-    const response = await fetch(url, {
-      method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000),
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", method, params, id: "covendro-origin-funding" }),
-    });
-    const payload = await response.json() as { result?: unknown; error?: unknown };
-    if (!response.ok || payload.error || !payload.result) throw new Error("NEAR RPC did not return a result");
-    return payload.result;
+    mainnet = await rpc.isMainnet();
   } catch {
     throw new ApiError(503, "NEAR_FUNDING_EVIDENCE_UNAVAILABLE", "NEAR funding evidence is unavailable; the reservation remains active");
   }
-}
+  if (!mainnet) throw new ApiError(503, "NEAR_RPC_NETWORK_MISMATCH", "The funding RPC must connect to NEAR mainnet");
 
-export async function verifyNearFunding(input: {
-  txHash: string; signerId: string; tokenContract: string; recipient: string; amountAtomic: string; memo: string | null;
-}) {
-  const network = z.object({ chain_id: z.literal("mainnet") }).safeParse(await nearRpc("status", {}));
-  if (!network.success) throw new ApiError(503, "NEAR_RPC_NETWORK_MISMATCH", "The funding RPC must connect to NEAR mainnet");
-
-  const raw = await nearRpc("tx", { tx_hash: input.txHash, sender_account_id: input.signerId, wait_until: "FINAL" });
+  const raw = await evidenceRequest("tx", { tx_hash: input.txHash, sender_account_id: input.signerId, wait_until: "FINAL" });
   const parsed = finalTransaction.safeParse(raw);
   if (!parsed.success) throw new ApiError(409, "FUNDING_NOT_VERIFIED", "A finalized successful NEAR token transfer is required");
 

@@ -1,13 +1,12 @@
 import type { PaymentOutcome, PaymentQuoteInput } from "@covendro/shared";
-import { canTransitionInvoice } from "@covendro/shared";
 import { prisma } from "../db/prisma.js";
 import { ApiError } from "../errors.js";
 import { getPaymentRail } from "./payments/payment-rail-factory.js";
 import { MockPaymentRail } from "./payments/mock-payment-rail.js";
 import { summarizeAttempt } from "./payments/live-payment-service.js";
-import { currentPayableTerms } from "./payable-terms.js";
-import { assessInvoiceControls } from "./risk-assessment-service.js";
+import { assessQuoteAuthorization, requirePreviewApprovals } from "./payable-authorization.js";
 import { syncLedgerEntry } from "./ledger-service.js";
+import { persistMockOutcome } from "./payment-outcome-service.js";
 
 type Actor = { id: string; role: string; organizationId: string };
 
@@ -46,10 +45,7 @@ export async function createPaymentQuote(invoiceId: string, actor: Actor, reques
   if (invoice.status !== "APPROVED") throw new ApiError(409, "INVOICE_NOT_APPROVED", "Only approved invoices can receive a payment quote");
   if (invoice.vendorRiskDecision === "BLOCK" || invoice.policyDecision === "BLOCK") throw new ApiError(409, "PAYMENT_BLOCKED", "Treasury policy or vendor risk blocked this payment");
 
-  const controls = await assessInvoiceControls(invoice.id, actor.organizationId);
-  if (controls.policy.decision === "BLOCK" || controls.vendorRisk.decision === "BLOCK") {
-    throw new ApiError(409, "PAYMENT_BLOCKED", "The current treasury policy or vendor risk blocks this payment");
-  }
+  const controls = await assessQuoteAuthorization(invoice.id, actor.organizationId);
 
   const rail = getPaymentRail();
   const treasuryIdentity = await prisma.treasuryIdentity.findFirst({ where: { organizationId: actor.organizationId }, orderBy: { createdAt: "asc" } });
@@ -93,16 +89,7 @@ export async function createPaymentQuote(invoiceId: string, actor: Actor, reques
       throw new ApiError(409, "TREASURY_POLICY_CHANGED", "Treasury policy changed while preparing the quote. Request a fresh quote");
     }
 
-    if (pilotMode) {
-      const approvedInvoice = await tx.invoice.findUniqueOrThrow({ where: { id: invoice.id } });
-      const payableTermsJson = await currentPayableTerms(tx, approvedInvoice);
-      const matchingApprovals = await tx.approval.count({
-        where: { invoiceId: invoice.id, approvalRound: invoice.approvalRound, decision: "APPROVED", payableTermsJson },
-      });
-      if (matchingApprovals < Math.max(1, approvedInvoice.requiredApprovals ?? 1)) {
-        throw new ApiError(409, "APPROVAL_TERMS_CHANGED", "The current payable needs fresh reviewer approval");
-      }
-    }
+    if (pilotMode) await requirePreviewApprovals(tx, invoice.id, actor.organizationId);
 
     const current = await tx.payment.findUnique({ where: { invoiceId: invoice.id } });
     const payment = current
@@ -154,16 +141,6 @@ export async function simulatePayment(paymentId: string, actor: Actor, outcome: 
     await prisma.payment.update({ where: { id: payment.id }, data: { status: "PAYMENT_PENDING", providerStatus: "PROCESSING" } });
     await prisma.invoice.update({ where: { id: payment.invoiceId }, data: { status: "PAYMENT_PENDING", auditEvents: { create: { organizationId: actor.organizationId, actorId: actor.id, eventType: "PAYMENT_SIMULATION_STARTED", description: "Mock payment simulation started", metadataJson: JSON.stringify({ outcome }), requestId } } } });
   }
-  const finalStatus = result.status;
-  const transitionFrom = outcome === "EXPIRED" ? payment.invoice.status : payment.invoice.status === "QUOTE_READY" ? "PAYMENT_PENDING" : payment.invoice.status;
-  if (!canTransitionInvoice(transitionFrom, finalStatus)) throw new ApiError(409, "INVALID_PAYMENT_TRANSITION", `Invoice cannot move from ${transitionFrom} to ${finalStatus}`);
-  const eventType = outcome === "SUCCESS" ? "PAYMENT_SIMULATED" : outcome === "REFUNDED" ? "PAYMENT_REFUNDED" : outcome === "FAILED" ? "PAYMENT_FAILED" : "PAYMENT_EXPIRED";
-  const updated = await prisma.$transaction(async (tx) => {
-    const savedPayment = await tx.payment.update({ where: { id: payment.id }, data: { status: finalStatus, providerStatus: result.providerStatus, transactionHash: result.transactionHash, refundStatus: result.refundStatus, paidAt: finalStatus === "PAID" ? new Date() : null } });
-    await tx.invoice.update({ where: { id: payment.invoiceId }, data: { status: finalStatus, auditEvents: { create: { organizationId: actor.organizationId, actorId: actor.id, eventType, description: `Mock payment outcome: ${outcome}`, metadataJson: JSON.stringify({ outcome, paymentId: payment.id }), requestId } } } });
-    const approval = payment.invoice.approvals.find((item) => item.decision === "APPROVED");
-    await syncLedgerEntry(tx, { invoiceId: payment.invoiceId, paymentId: savedPayment.id, grossAmountMinor: payment.invoice.amountMinor, currency: payment.invoice.currency, paymentStatus: finalStatus, paymentRail: savedPayment.rail, quoteId: savedPayment.quoteId, transactionHash: savedPayment.transactionHash, refundStatus: savedPayment.refundStatus, paidAt: savedPayment.paidAt, approvedAt: approval?.createdAt });
-    return savedPayment;
-  });
+  const updated = await persistMockOutcome(payment, result, actor, requestId, outcome);
   return { payment: await findPayment(updated.id, actor.organizationId), idempotent: false };
 }
